@@ -2,7 +2,7 @@
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
 
-// MyTrainer v1.0 - F6: menu | Up/Down | Left/Right (hold Left Shift: jump 25) | Enter | Backspace: back
+// MyTrainer v1.2 - F6: menu | Up/Down | Left/Right (hold Left Ctrl: jump 10) | Enter | Backspace: back
 
 struct Model { const char* Name; ActorModel Id; };
 static const Model Models[] = {
@@ -1283,7 +1283,7 @@ static std::vector<std::string> Rows()
     std::vector<std::string> rows;
     if (Current == MAIN) rows = { "Spawn my gang  >", "Gang orders  >", "Rival gang  >", "World powers  >" };
     if (Current == ORDERS) rows = { "Follow me", "Whistle (come here)", "Get horses", "Attack rivals", "Dismiss gang" };
-    if (Current == RIVAL) rows = { "Choose enemy  >", "Count: < " + std::to_string(RivalCount) + " >", "SUMMON", "Clear list", "Burn rivals", "Kill rivals", "Remove rivals" };
+    if (Current == RIVAL) rows = { "Choose enemy  >", "Count: < " + std::to_string(RivalCount) + " >", "SUMMON again", "Clear list", "Burn rivals", "Kill rivals", "Remove rivals" };
     if (Current == WORLDMENU) rows = { std::string("Stop the world: < ") + (Frozen.empty() ? "OFF" : "ON") + " >", "Time speed: < " + std::to_string(TimePercent) + "% >", std::string("NPC war: < ") + (WarOn ? "ON" : "OFF") + " >", "Kill everyone around" };
     if (Current == CATEGORIES) for (const char* c : Categories) rows.push_back(std::string(c) + "  >");
     if (Current == CHARACTERS) for (int i : ByCategory[Category]) rows.push_back(Models[i].Name);
@@ -1343,7 +1343,7 @@ static void Select()
             OpenScreen(CHARACTERS);
             break;
         case CHARACTERS:
-            if (PickingRival) { RivalIndex = ModelAt(row); AddRivals(); }
+            if (PickingRival) { RivalIndex = ModelAt(row); Rivals.assign(RivalCount, RivalIndex); SummonRivals(); }
             else { ModelIndex = ModelAt(row); for (int i = 0; i < SpawnAmount; i++) Recruit(); }
             break;
     }
@@ -1386,7 +1386,9 @@ static void Click(int _Pitch)
         'R','I','F','F', 0xDD,0x01,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0, 1,0, 1,0,
         0x22,0x56,0,0, 0x22,0x56,0,0, 1,0, 8,0, 'd','a','t','a', 0xB9,0x01,0,0 };
 
-    PlaySoundA(nullptr, nullptr, 0); // stop the previous click before rewriting it
+    static uint64_t last = 0;
+    if (GetTickCount64() - last < 40) return; // the previous click is still playing
+    last = GetTickCount64();
     memcpy(wave, header, 44);
     for (int i = 0; i < 441; i++)
     {
@@ -1470,7 +1472,7 @@ void Application::Initialize(HMODULE _Module)
 
         while (true)
         {
-            if (menu.Hit()) { open = !open; Click(700); }
+            if (menu.Hit()) { open = !open; if (open) Click(700); }
 
             // read every key each frame so none of them gets stuck
             bool u = up.Hit(), d = down.Hit(), l = left.Hit(), r = right.Hit(), b = back.Hit(), e = enter.Hit();
@@ -1480,7 +1482,7 @@ void Application::Initialize(HMODULE _Module)
                 int size = (int)Rows().size();
                 int& cursor = Cursor[Current];
                 if (cursor >= size) cursor = 0;
-                int jump = REDHOOK::IS_KEY_DOWN(KEY_LEFT_SHIFT) ? 10 : 1;
+                int jump = REDHOOK::IS_KEY_DOWN(KEY_LEFT_CTRL) ? 10 : 1;
                 int side = r ? 1 : (l ? -1 : 0);
 
                 if (side != 0)
@@ -1495,10 +1497,10 @@ void Application::Initialize(HMODULE _Module)
 
                 if (u) { cursor = ((cursor - jump) % size + size) % size; Click(900); }
                 else if (d) { cursor = (cursor + jump) % size; Click(900); }
-                else if (b) { Back(); Click(600); }
+                else if (b) { if (Current == MAIN) open = false; else { Back(); Click(600); } }
                 else if (e) { Click(1500); Select(); }
 
-                Draw();
+                if (open) Draw();
             }
 
             if (!Frozen.empty()) HoldWorld();
