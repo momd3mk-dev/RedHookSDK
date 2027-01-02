@@ -1,6 +1,8 @@
 #include <pch.h>
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 
-// MyTrainer v0.7 - F6: menu | Up/Down | Left/Right (hold Left Shift: jump 25) | Enter | Backspace: back
+// MyTrainer v1.0 - F6: menu | Up/Down | Left/Right (hold Left Shift: jump 25) | Enter | Backspace: back
 
 struct Model { const char* Name; ActorModel Id; };
 static const Model Models[] = {
@@ -1142,7 +1144,8 @@ static void Remove(std::vector<Actor>& _List)
 
 static Actor World[8192];
 static std::vector<Actor> Frozen;
-static bool SlowTime = false;
+static int TimePercent = 100;
+static std::vector<Vector3> FrozenAt;
 
 static int Others(std::vector<Actor>& _Out)
 {
@@ -1160,12 +1163,37 @@ static void ToggleFreeze()
     {
         for (Actor a : Frozen) if (ENTITY::IS_ACTOR_VALID(a)) ENTITY::SET_MOVER_FROZEN(a, false);
         Frozen.clear();
+        FrozenAt.clear();
         Show("World resumed");
         return;
     }
-    Others(Frozen);
-    for (Actor a : Frozen) ENTITY::SET_MOVER_FROZEN(a, true);
-    Show("World frozen");
+    Actor player = ACTOR::GET_PLAYER_ACTOR(-1);
+    Actor myHorse = RIDING::IS_ACTOR_RIDING(player) ? RIDING::GET_MOUNT(player) : 0;
+
+    std::vector<Actor> all;
+    Others(all);
+    for (Actor a : all)
+    {
+        // riders stay on their horse, which is held itself
+        if (a == myHorse || RIDING::IS_ACTOR_RIDING(a)) continue;
+        Frozen.push_back(a);
+        FrozenAt.push_back(ACTOR::GET_POSITION(a));
+    }
+    Show("World stopped");
+}
+
+// Runs every frame while the world is stopped
+static void HoldWorld()
+{
+    for (size_t i = 0; i < Frozen.size(); i++)
+    {
+        Actor a = Frozen[i];
+        if (!Alive(a)) continue;
+        ENTITY::SET_MOVER_FROZEN(a, true);
+        ENTITY::SET_ACTOR_SPEED(a, 0.0f);
+        Vector3 pos = FrozenAt[i];
+        ACTOR::TELEPORT_ACTOR(a, &pos, false, false, false);
+    }
 }
 
 static void KillAll()
@@ -1175,21 +1203,51 @@ static void KillAll()
     for (Actor a : list) HEALTH::KILL_ACTOR(a);
 }
 
-static void Chaos()
+static bool WarOn = false;
+static std::vector<Actor> Fighting;
+static uint64_t NextWar = 0;
+
+// While the war is on, new people nearby are paired up every 3 seconds
+static void RunWar()
 {
-    std::vector<Actor> list;
-    Others(list);
-    for (size_t i = 0; i + 1 < list.size(); i += 2)
+    if (!WarOn || GetTickCount64() < NextWar) return;
+    NextWar = GetTickCount64() + 3000;
+
+    std::vector<Actor> all, fresh;
+    Others(all);
+    for (Actor a : all)
     {
-        TASKS::TASK_KILL_CHAR(list[i], list[i + 1]);
-        TASKS::TASK_KILL_CHAR(list[i + 1], list[i]);
+        bool busy = false;
+        for (Actor f : Fighting) if (f == a) busy = true;
+        for (Actor g : Gang) if (g == a) busy = true;
+        if (!busy) fresh.push_back(a);
+    }
+    for (size_t i = 0; i + 1 < fresh.size(); i += 2)
+    {
+        TASKS::TASK_KILL_CHAR(fresh[i], fresh[i + 1]);
+        TASKS::TASK_KILL_CHAR(fresh[i + 1], fresh[i]);
+        Fighting.push_back(fresh[i]);
+        Fighting.push_back(fresh[i + 1]);
     }
 }
 
-static void ToggleSlow()
+static void ToggleWar()
 {
-    SlowTime = !SlowTime;
-    REDHOOK::SET_TIME_SCALE(SlowTime ? 0.3f : 1.0f);
+    WarOn = !WarOn;
+    NextWar = 0;
+    if (!WarOn)
+    {
+        for (Actor a : Fighting) if (Alive(a)) TASKS::TASK_CLEAR(a);
+        Fighting.clear();
+    }
+}
+
+static void ChangeTime(int _Step)
+{
+    TimePercent += _Step * 10;
+    if (TimePercent < 10) TimePercent = 10;
+    if (TimePercent > 200) TimePercent = 200;
+    REDHOOK::SET_TIME_SCALE(TimePercent / 100.0f);
 }
 
 // ---------------- Menu ----------------
@@ -1217,6 +1275,8 @@ static int Current = MAIN;
 static int Cursor[6] = { 0 };
 static bool PickingRival = false;
 static int Category = 0;
+static int SpawnAmount = 1;
+static std::vector<int> ByCategory[8]; // filled once, so the menu stays fast
 
 static std::vector<std::string> Rows()
 {
@@ -1224,17 +1284,20 @@ static std::vector<std::string> Rows()
     if (Current == MAIN) rows = { "Spawn my gang  >", "Gang orders  >", "Rival gang  >", "World powers  >" };
     if (Current == ORDERS) rows = { "Follow me", "Whistle (come here)", "Get horses", "Attack rivals", "Dismiss gang" };
     if (Current == RIVAL) rows = { "Choose enemy  >", "Count: < " + std::to_string(RivalCount) + " >", "SUMMON", "Clear list", "Burn rivals", "Kill rivals", "Remove rivals" };
-    if (Current == WORLDMENU) rows = { Frozen.empty() ? "Stop the world" : "Resume the world", SlowTime ? "Normal time" : "Slow time", "Everyone fights", "Kill everyone around" };
+    if (Current == WORLDMENU) rows = { std::string("Stop the world: < ") + (Frozen.empty() ? "OFF" : "ON") + " >", "Time speed: < " + std::to_string(TimePercent) + "% >", std::string("NPC war: < ") + (WarOn ? "ON" : "OFF") + " >", "Kill everyone around" };
     if (Current == CATEGORIES) for (const char* c : Categories) rows.push_back(std::string(c) + "  >");
-    if (Current == CHARACTERS) for (int i = 0; i < ModelCount; i++) if (CategoryOf(Models[i].Name) == Category) rows.push_back(Models[i].Name);
+    if (Current == CHARACTERS) for (int i : ByCategory[Category]) rows.push_back(Models[i].Name);
     return rows;
+}
+
+static void BuildCategories()
+{
+    for (int i = 0; i < ModelCount; i++) ByCategory[CategoryOf(Models[i].Name)].push_back(i);
 }
 
 static int ModelAt(int _Row)
 {
-    for (int i = 0; i < ModelCount; i++)
-        if (CategoryOf(Models[i].Name) == Category && _Row-- == 0) return i;
-    return 0;
+    return ByCategory[Category][_Row];
 }
 
 static void OpenScreen(int _Screen)
@@ -1252,7 +1315,7 @@ static void Select()
             if (row == 1) OpenScreen(ORDERS);
             if (row == 2) OpenScreen(RIVAL);
             if (row == 3) OpenScreen(WORLDMENU);
-            break;
+                        break;
         case ORDERS:
             if (row == 0) Follow();
             if (row == 1) Whistle();
@@ -1270,8 +1333,8 @@ static void Select()
             break;
         case WORLDMENU:
             if (row == 0) ToggleFreeze();
-            if (row == 1) ToggleSlow();
-            if (row == 2) Chaos();
+            if (row == 1) { TimePercent = 100; REDHOOK::SET_TIME_SCALE(1.0f); }
+            if (row == 2) ToggleWar();
             if (row == 3) KillAll();
             break;
         case CATEGORIES:
@@ -1281,7 +1344,7 @@ static void Select()
             break;
         case CHARACTERS:
             if (PickingRival) { RivalIndex = ModelAt(row); AddRivals(); }
-            else { ModelIndex = ModelAt(row); Recruit(); }
+            else { ModelIndex = ModelAt(row); for (int i = 0; i < SpawnAmount; i++) Recruit(); }
             break;
     }
 }
@@ -1314,6 +1377,43 @@ static void Text(const std::string& _Text, float _X, float _Y, int _R, int _G, i
 
     RH_DrawText(copy, _X, _Y, 0, scale, _R, _G, _B, 255, TextAlignment_Left);
 }
+
+// A short click made in memory, played without pausing the game
+static void Click(int _Pitch)
+{
+    static unsigned char wave[44 + 441];
+    const unsigned char header[44] = {
+        'R','I','F','F', 0xDD,0x01,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0, 1,0, 1,0,
+        0x22,0x56,0,0, 0x22,0x56,0,0, 1,0, 8,0, 'd','a','t','a', 0xB9,0x01,0,0 };
+
+    PlaySoundA(nullptr, nullptr, 0); // stop the previous click before rewriting it
+    memcpy(wave, header, 44);
+    for (int i = 0; i < 441; i++)
+    {
+        int volume = 30 * (441 - i) / 441;
+        wave[44 + i] = (unsigned char)(128 + (((i * _Pitch * 2) / 22050) % 2 ? volume : -volume));
+    }
+    PlaySoundA((LPCSTR)wave, nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+// One step per press, then repeats if the key is held
+struct Key
+{
+    KeyCode Code;
+    bool Was;
+    uint64_t Next;
+
+    bool Hit()
+    {
+        bool down = REDHOOK::IS_KEY_DOWN(Code);
+        uint64_t now = GetTickCount64();
+        bool hit = false;
+        if (down && !Was) { hit = true; Next = now + 350; }
+        else if (down && now >= Next) { hit = true; Next = now + 80; }
+        Was = down;
+        return hit;
+    }
+};
 
 static void Draw()
 {
@@ -1351,7 +1451,7 @@ static void Draw()
     }
 
     RH_DrawRect(x, y, w, h, 5, 5, 8, 235);
-    Text("Enter: select   Backspace: back", x + pad, y + 0.008f, 160, 165, 180);
+    Text(Current == CHARACTERS && !PickingRival ? "Left/Right amount: < " + std::to_string(SpawnAmount) + " >" : "Enter: select   Backspace: back", x + pad, y + 0.008f, 160, 165, 180);
 
     // Arabic font test: the word "marhaba" with joined letters, right to left
     if (Current == MAIN)
@@ -1362,11 +1462,18 @@ void Application::Initialize(HMODULE _Module)
 {
     ScriptRegister(_Module, []
     {
+        BuildCategories();
+
         bool open = false;
+        Key menu{ KEY_F6 }, up{ KEY_UP_ARROW }, down{ KEY_DOWN_ARROW }, left{ KEY_LEFT_ARROW },
+            right{ KEY_RIGHT_ARROW }, back{ KEY_BACKSPACE }, enter{ KEY_ENTER };
 
         while (true)
         {
-            if (REDHOOK::IS_KEY_PRESSED(KEY_F6)) open = !open;
+            if (menu.Hit()) { open = !open; Click(700); }
+
+            // read every key each frame so none of them gets stuck
+            bool u = up.Hit(), d = down.Hit(), l = left.Hit(), r = right.Hit(), b = back.Hit(), e = enter.Hit();
 
             if (open)
             {
@@ -1374,21 +1481,28 @@ void Application::Initialize(HMODULE _Module)
                 int& cursor = Cursor[Current];
                 if (cursor >= size) cursor = 0;
                 int jump = REDHOOK::IS_KEY_DOWN(KEY_LEFT_SHIFT) ? 10 : 1;
+                int side = r ? 1 : (l ? -1 : 0);
 
-                if (Current == RIVAL && cursor == 1)
+                if (side != 0)
                 {
-                    if (REDHOOK::IS_KEY_PRESSED(KEY_LEFT_ARROW) && RivalCount > 1) RivalCount--;
-                    if (REDHOOK::IS_KEY_PRESSED(KEY_RIGHT_ARROW)) RivalCount++;
+                    if (Current == RIVAL && cursor == 1 && RivalCount + side >= 1) RivalCount += side;
+                    if (Current == WORLDMENU && cursor == 1) ChangeTime(side);
+                    if (Current == CHARACTERS && !PickingRival && SpawnAmount + side >= 1) SpawnAmount += side;
+                    if (Current == WORLDMENU && cursor == 0) ToggleFreeze();
+                    if (Current == WORLDMENU && cursor == 2) ToggleWar();
+                    Click(1200);
                 }
 
-                if (REDHOOK::IS_KEY_PRESSED(KEY_UP_ARROW)) cursor = ((cursor - jump) % size + size) % size;
-                else if (REDHOOK::IS_KEY_PRESSED(KEY_DOWN_ARROW)) cursor = (cursor + jump) % size;
-                else if (REDHOOK::IS_KEY_PRESSED(KEY_BACKSPACE)) Back();
-                else if (REDHOOK::IS_KEY_PRESSED(KEY_ENTER)) Select();
+                if (u) { cursor = ((cursor - jump) % size + size) % size; Click(900); }
+                else if (d) { cursor = (cursor + jump) % size; Click(900); }
+                else if (b) { Back(); Click(600); }
+                else if (e) { Click(1500); Select(); }
 
                 Draw();
             }
 
+            if (!Frozen.empty()) HoldWorld();
+            RunWar();
             ScriptWait(0);
         }
     });
