@@ -1,6 +1,6 @@
 #include <pch.h>
 
-// MyTrainer v0.3 - F6: menu | Up/Down | Left/Right (hold Left Shift: jump 25) | Enter | Backspace: back
+// MyTrainer v0.7 - F6: menu | Up/Down | Left/Right (hold Left Shift: jump 25) | Enter | Backspace: back
 
 struct Model { const char* Name; ActorModel Id; };
 static const Model Models[] = {
@@ -1054,6 +1054,7 @@ static void Recruit()
     Actor actor = Spawn(Models[ModelIndex].Id, 2.0f);
     if (!actor) return;
     Gang.push_back(actor);
+    FACTION::SET_ACTOR_FACTION(actor, FACTION::GET_ACTOR_FACTION(ACTOR::GET_PLAYER_ACTOR(-1)));
     TASKS::TASK_FOLLOW_ACTOR(actor, ACTOR::GET_PLAYER_ACTOR(-1));
 }
 
@@ -1137,100 +1138,224 @@ static void Remove(std::vector<Actor>& _List)
     _List.clear();
 }
 
-// ---------------- Menu ----------------
+// ---------------- World ----------------
 
-struct Entry { const char* Label; int Action; int Page; };
+static Actor World[8192];
+static std::vector<Actor> Frozen;
+static bool SlowTime = false;
 
-enum { ACT_OPEN, ACT_MODEL, ACT_FOLLOW, ACT_WHISTLE, ACT_HORSES, ACT_ATTACK, ACT_DISMISS,
-       ACT_RIVALMODEL, ACT_COUNT, ACT_ADD, ACT_SUMMON, ACT_CLEAR, ACT_BURN, ACT_KILL, ACT_REMOVE };
-
-static const Entry MainPage[] = { { "Spawn my gang", ACT_OPEN, 1 }, { "Gang orders", ACT_OPEN, 2 }, { "Rival gang", ACT_OPEN, 3 } };
-static const Entry SpawnPage[] = { { "Recruit", ACT_MODEL, 0 } };
-static const Entry OrderPage[] = { { "Follow me", ACT_FOLLOW, 0 }, { "Whistle (come here)", ACT_WHISTLE, 0 },
-    { "Get horses", ACT_HORSES, 0 }, { "Attack rivals", ACT_ATTACK, 0 }, { "Dismiss gang", ACT_DISMISS, 0 } };
-static const Entry RivalPage[] = { { "Character", ACT_RIVALMODEL, 0 }, { "Count", ACT_COUNT, 0 }, { "Add to list", ACT_ADD, 0 },
-    { "SUMMON", ACT_SUMMON, 0 }, { "Clear list", ACT_CLEAR, 0 }, { "Burn rivals", ACT_BURN, 0 },
-    { "Kill rivals", ACT_KILL, 0 }, { "Remove rivals", ACT_REMOVE, 0 } };
-
-struct Page { const char* Title; const Entry* Entries; int Size; };
-static const Page Pages[] = { { "MY TRAINER", MainPage, 3 }, { "SPAWN", SpawnPage, 1 },
-    { "GANG ORDERS", OrderPage, 5 }, { "RIVAL GANG", RivalPage, 8 } };
-
-static int CurrentPage = 0;
-static int Selected[4] = { 0, 0, 0, 0 };
-
-static void RunAction(const Entry& _Entry)
+static int Others(std::vector<Actor>& _Out)
 {
-    switch (_Entry.Action)
+    Actor player = ACTOR::GET_PLAYER_ACTOR(-1);
+    int count = REDHOOK::WORLD_GET_ALL_ACTORS(World);
+    _Out.clear();
+    for (int i = 0; i < count && i < 8192; i++)
+        if (World[i] != player && Alive(World[i])) _Out.push_back(World[i]);
+    return (int)_Out.size();
+}
+
+static void ToggleFreeze()
+{
+    if (!Frozen.empty())
     {
-        case ACT_OPEN: CurrentPage = _Entry.Page; break;
-        case ACT_MODEL: Recruit(); break;
-        case ACT_FOLLOW: Follow(); break;
-        case ACT_WHISTLE: Whistle(); break;
-        case ACT_HORSES: Mounts(); break;
-        case ACT_ATTACK: Attack(); break;
-        case ACT_DISMISS: Remove(Gang); break;
-        case ACT_ADD: AddRivals(); break;
-        case ACT_SUMMON: SummonRivals(); break;
-        case ACT_CLEAR: Rivals.clear(); break;
-        case ACT_BURN: Burn(); break;
-        case ACT_KILL: KillEnemies(); break;
-        case ACT_REMOVE: Remove(Enemies); break;
+        for (Actor a : Frozen) if (ENTITY::IS_ACTOR_VALID(a)) ENTITY::SET_MOVER_FROZEN(a, false);
+        Frozen.clear();
+        Show("World resumed");
+        return;
+    }
+    Others(Frozen);
+    for (Actor a : Frozen) ENTITY::SET_MOVER_FROZEN(a, true);
+    Show("World frozen");
+}
+
+static void KillAll()
+{
+    std::vector<Actor> list;
+    Others(list);
+    for (Actor a : list) HEALTH::KILL_ACTOR(a);
+}
+
+static void Chaos()
+{
+    std::vector<Actor> list;
+    Others(list);
+    for (size_t i = 0; i + 1 < list.size(); i += 2)
+    {
+        TASKS::TASK_KILL_CHAR(list[i], list[i + 1]);
+        TASKS::TASK_KILL_CHAR(list[i + 1], list[i]);
     }
 }
 
-// Screen coordinates go from 0 to 1. Font scale has no documented unit, so measure it.
-static float TextScale()
+static void ToggleSlow()
 {
-    float width = RH_GetTextWidth("ABCDEFGHIJ", 0, 1.0f);
-    return width > 0.0f ? 0.075f / width : 0.3f;
+    SlowTime = !SlowTime;
+    REDHOOK::SET_TIME_SCALE(SlowTime ? 0.3f : 1.0f);
 }
 
+// ---------------- Menu ----------------
+
+enum Screen { MAIN, ORDERS, RIVAL, WORLDMENU, CATEGORIES, CHARACTERS };
+
+static const char* Categories[] = { "Law", "Soldiers", "Gangs", "Criminals", "Townfolk", "Story", "Horses", "Other" };
+
+static int CategoryOf(const char* _Name)
+{
+    std::string n = _Name;
+    auto has = [&](const char* _Part) { return n.find(_Part) != std::string::npos; };
+    auto starts = [&](const char* _Part) { return n.rfind(_Part, 0) == 0; };
+    if (starts("LAW_")) return 0;
+    if (has("ARMY")) return 1;
+    if (starts("GANG_")) return 2;
+    if (has("CRIMINAL")) return 3;
+    if (starts("ASIAN_") || starts("BLACK_") || starts("CAUCASIAN_") || starts("HISPANIC_") || starts("NATIVE_")) return 4;
+    if (starts("RCM_") || starts("COMPANION_") || starts("MISC_")) return 5;
+    if (starts("RIDEABLE_")) return 6;
+    return 7;
+}
+
+static int Current = MAIN;
+static int Cursor[6] = { 0 };
+static bool PickingRival = false;
+static int Category = 0;
+
+static std::vector<std::string> Rows()
+{
+    std::vector<std::string> rows;
+    if (Current == MAIN) rows = { "Spawn my gang  >", "Gang orders  >", "Rival gang  >", "World powers  >" };
+    if (Current == ORDERS) rows = { "Follow me", "Whistle (come here)", "Get horses", "Attack rivals", "Dismiss gang" };
+    if (Current == RIVAL) rows = { "Choose enemy  >", "Count: < " + std::to_string(RivalCount) + " >", "SUMMON", "Clear list", "Burn rivals", "Kill rivals", "Remove rivals" };
+    if (Current == WORLDMENU) rows = { Frozen.empty() ? "Stop the world" : "Resume the world", SlowTime ? "Normal time" : "Slow time", "Everyone fights", "Kill everyone around" };
+    if (Current == CATEGORIES) for (const char* c : Categories) rows.push_back(std::string(c) + "  >");
+    if (Current == CHARACTERS) for (int i = 0; i < ModelCount; i++) if (CategoryOf(Models[i].Name) == Category) rows.push_back(Models[i].Name);
+    return rows;
+}
+
+static int ModelAt(int _Row)
+{
+    for (int i = 0; i < ModelCount; i++)
+        if (CategoryOf(Models[i].Name) == Category && _Row-- == 0) return i;
+    return 0;
+}
+
+static void OpenScreen(int _Screen)
+{
+    Current = _Screen;
+}
+
+static void Select()
+{
+    int row = Cursor[Current];
+    switch (Current)
+    {
+        case MAIN:
+            if (row == 0) { PickingRival = false; OpenScreen(CATEGORIES); }
+            if (row == 1) OpenScreen(ORDERS);
+            if (row == 2) OpenScreen(RIVAL);
+            if (row == 3) OpenScreen(WORLDMENU);
+            break;
+        case ORDERS:
+            if (row == 0) Follow();
+            if (row == 1) Whistle();
+            if (row == 2) Mounts();
+            if (row == 3) Attack();
+            if (row == 4) Remove(Gang);
+            break;
+        case RIVAL:
+            if (row == 0) { PickingRival = true; OpenScreen(CATEGORIES); }
+            if (row == 2) SummonRivals();
+            if (row == 3) Rivals.clear();
+            if (row == 4) Burn();
+            if (row == 5) KillEnemies();
+            if (row == 6) Remove(Enemies);
+            break;
+        case WORLDMENU:
+            if (row == 0) ToggleFreeze();
+            if (row == 1) ToggleSlow();
+            if (row == 2) Chaos();
+            if (row == 3) KillAll();
+            break;
+        case CATEGORIES:
+            Category = row;
+            Cursor[CHARACTERS] = 0;
+            OpenScreen(CHARACTERS);
+            break;
+        case CHARACTERS:
+            if (PickingRival) { RivalIndex = ModelAt(row); AddRivals(); }
+            else { ModelIndex = ModelAt(row); Recruit(); }
+            break;
+    }
+}
+
+static void Back()
+{
+    if (Current == CHARACTERS) Current = CATEGORIES;
+    else if (Current == CATEGORIES) Current = PickingRival ? RIVAL : MAIN;
+    else Current = MAIN;
+}
+
+// Screen and text widths go from 0 to 1. Every line is shrunk to fit its box.
 static void Text(const std::string& _Text, float _X, float _Y, int _R, int _G, int _B)
 {
-    static float scale = 0.0f;
-    if (scale == 0.0f) scale = TextScale();
-    RH_DrawText(_Text.c_str(), _X, _Y, 0, scale, _R, _G, _B, 255, TextAlignment_Left);
+    const float maxWidth = 0.22f;
+    const float charWidth = 0.006f;
+
+    float sample = RH_GetTextWidth("ABCDEFGHIJ", 0, 1.0f);
+    float scale = sample > 0.0f ? charWidth * 10.0f / sample : 0.25f;
+
+    float width = RH_GetTextWidth(_Text.c_str(), 0, 1.0f);
+    if (width > 0.0f && width * scale > maxWidth) scale = maxWidth / width;
+
+    // RedHook draws later and keeps only the pointer, so each line needs its own lasting copy
+    static char buffers[512][128];
+    static int next = 0;
+    char* copy = buffers[next];
+    next = (next + 1) % 512;
+    strncpy_s(copy, 128, _Text.c_str(), _TRUNCATE);
+
+    RH_DrawText(copy, _X, _Y, 0, scale, _R, _G, _B, 255, TextAlignment_Left);
 }
 
 static void Draw()
 {
-    const Page& page = Pages[CurrentPage];
-    const float x = 0.03f, w = 0.27f, h = 0.04f;
-    float y = 0.08f;
+    static const char* Titles[] = { "MAIN MENU", "GANG ORDERS", "RIVAL GANG", "WORLD", "CATEGORIES", "CHARACTERS" };
+    std::vector<std::string> rows = Rows();
+    const float x = 0.02f, w = 0.24f, h = 0.037f, pad = 0.008f;
+    float y = 0.05f;
 
-    RH_DrawRect(x, y, w, 0.06f, 150, 20, 20, 235);
-    Text(page.Title, x + 0.01f, y + 0.015f, 255, 255, 255);
-    y += 0.06f;
+    const int visible = 12;
+    int cursor = Cursor[Current];
+    int first = cursor < visible ? 0 : cursor - visible + 1;
 
-    for (int i = 0; i < page.Size; i++)
+    // black header with the position counter on the right
+    RH_DrawRect(x, y, w, 0.045f, 5, 5, 8, 250);
+    Text(Titles[Current], x + pad, y + 0.012f, 255, 255, 255);
+    Text(std::to_string(cursor + 1) + " / " + std::to_string(rows.size()), x + w - 0.05f, y + 0.012f, 255, 255, 255);
+    y += 0.045f;
+
+    for (int i = first; i < (int)rows.size() && i < first + visible; i++)
     {
-        const Entry& e = page.Entries[i];
-        bool on = i == Selected[CurrentPage];
+        bool on = i == cursor;
+        std::string label = rows[i];
 
-        if (on) RH_DrawRect(x, y, w, h, 235, 235, 235, 245);
-        else RH_DrawRect(x, y, w, h, 15, 15, 15, 215);
+        // "  >" marks a submenu: draw the arrow at the right edge
+        bool submenu = label.size() > 3 && label.compare(label.size() - 3, 3, "  >") == 0;
+        if (submenu) label.resize(label.size() - 3);
 
-        std::string label = e.Label;
-        if (e.Action == ACT_COUNT) label += ": < " + std::to_string(RivalCount) + " >";
-        if (e.Action == ACT_OPEN) label += "  >";
+        if (on) RH_DrawRect(x, y, w, h, 232, 232, 236, 255);
+        else RH_DrawRect(x, y, w, h, 40, 52, 80, 245);
 
-        int c = on ? 10 : 240;
-        Text(label, x + 0.01f, y + 0.01f, c, c, c);
+        int c = on ? 15 : 240;
+        Text(label, x + pad, y + 0.008f, c, c, c);
+        if (submenu) Text(">", x + w - 0.015f, y + 0.008f, c, c, c);
         y += h;
-
-        // character name on its own line
-        if (e.Action == ACT_MODEL || e.Action == ACT_RIVALMODEL)
-        {
-            const char* name = Models[e.Action == ACT_MODEL ? ModelIndex : RivalIndex].Name;
-            RH_DrawRect(x, y, w, h, 40, 40, 40, 215);
-            Text(std::string("< ") + name + " >", x + 0.01f, y + 0.01f, 255, 210, 90);
-            y += h;
-        }
     }
 
-    RH_DrawRect(x, y, w, h, 15, 15, 15, 235);
-    Text("Enter: select   Backspace: back   F6: close", x + 0.01f, y + 0.01f, 170, 170, 170);
+    RH_DrawRect(x, y, w, h, 5, 5, 8, 235);
+    Text("Enter: select   Backspace: back", x + pad, y + 0.008f, 160, 165, 180);
+
+    // Arabic font test: the word "marhaba" with joined letters, right to left
+    if (Current == MAIN)
+        Text("\xEF\xBA\x8E\xEF\xBA\x92\xEF\xBA\xA3\xEF\xBA\xAE\xEF\xBB\xA3", x + pad, y + h + 0.008f, 255, 255, 255);
 }
 
 void Application::Initialize(HMODULE _Module)
@@ -1245,26 +1370,21 @@ void Application::Initialize(HMODULE _Module)
 
             if (open)
             {
-                const Page& page = Pages[CurrentPage];
-                int& sel = Selected[CurrentPage];
-                const Entry& entry = page.Entries[sel];
+                int size = (int)Rows().size();
+                int& cursor = Cursor[Current];
+                if (cursor >= size) cursor = 0;
+                int jump = REDHOOK::IS_KEY_DOWN(KEY_LEFT_SHIFT) ? 10 : 1;
 
-                int move = 0;
-                if (REDHOOK::IS_KEY_PRESSED(KEY_LEFT_ARROW)) move = -1;
-                if (REDHOOK::IS_KEY_PRESSED(KEY_RIGHT_ARROW)) move = 1;
-                int step = REDHOOK::IS_KEY_DOWN(KEY_LEFT_SHIFT) ? 25 : 1;
-
-                if (move != 0)
+                if (Current == RIVAL && cursor == 1)
                 {
-                    if (entry.Action == ACT_MODEL) ModelIndex = (ModelIndex + ModelCount + move * step) % ModelCount;
-                    if (entry.Action == ACT_RIVALMODEL) RivalIndex = (RivalIndex + ModelCount + move * step) % ModelCount;
-                    if (entry.Action == ACT_COUNT && RivalCount + move >= 1) RivalCount += move;
+                    if (REDHOOK::IS_KEY_PRESSED(KEY_LEFT_ARROW) && RivalCount > 1) RivalCount--;
+                    if (REDHOOK::IS_KEY_PRESSED(KEY_RIGHT_ARROW)) RivalCount++;
                 }
 
-                if (REDHOOK::IS_KEY_PRESSED(KEY_UP_ARROW)) sel = (sel + page.Size - 1) % page.Size;
-                else if (REDHOOK::IS_KEY_PRESSED(KEY_DOWN_ARROW)) sel = (sel + 1) % page.Size;
-                else if (REDHOOK::IS_KEY_PRESSED(KEY_BACKSPACE)) CurrentPage = 0;
-                else if (REDHOOK::IS_KEY_PRESSED(KEY_ENTER)) RunAction(entry);
+                if (REDHOOK::IS_KEY_PRESSED(KEY_UP_ARROW)) cursor = ((cursor - jump) % size + size) % size;
+                else if (REDHOOK::IS_KEY_PRESSED(KEY_DOWN_ARROW)) cursor = (cursor + jump) % size;
+                else if (REDHOOK::IS_KEY_PRESSED(KEY_BACKSPACE)) Back();
+                else if (REDHOOK::IS_KEY_PRESSED(KEY_ENTER)) Select();
 
                 Draw();
             }
